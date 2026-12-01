@@ -100,6 +100,10 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+
+    // Optional client feature flags. Set LI_FF_CLIPBOARD_V1 to opt in to the
+    // encrypted Sunshine clipboard control protocol.
+    uint32_t clientFeatures;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -491,6 +495,11 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// Delivers a completed clipboard transfer. The binary temporary-file
+// descriptor is duplicated for the client and positioned at offset zero.
+// The callback owns it and must close it.
+typedef void(*ConnListenerClipboardReceived)(uint32_t formatId, uint64_t totalBytes, int fd);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -505,6 +514,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
+    ConnListenerClipboardReceived clipboardReceived;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1025,7 +1035,26 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_CLIPBOARD_V1            0x04 // Native clipboard transfers supported
+#define LI_FF_COMBINED_DISPLAY_V1    0x08 // Combined multi-monitor desktop streaming supported
+
+// Clipboard formats supported by LiSendClipboardData() and
+// ConnListenerClipboardReceived().
+#define LI_CLIPBOARD_FORMAT_SNAPSHOT         1
+#define LI_CLIPBOARD_FORMAT_EXPLORER_ARCHIVE 2
+
 uint32_t LiGetHostFeatureFlags(void);
+
+// Gets the negotiated stream dimensions. Valid after LiStartConnection() returns.
+bool LiGetCurrentStreamDimensions(int* width, int* height);
+
+// Queues a clipboard transfer from the current position of a readable,
+// seekable file descriptor. The descriptor is owned by common-c on both
+// success and failure, and the caller must not use or close it after calling
+// this function. Returns 0 when queued, LI_ERR_UNSUPPORTED when clipboard has
+// not been fully negotiated, or -1 for an invalid transfer or a full queue.
+int LiSendClipboardData(uint32_t formatId, uint64_t totalBytes, int fd);
+
 
 #ifdef __cplusplus
 }

@@ -1122,6 +1122,23 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
         EncryptionFeaturesEnabled = 0;
 
+        if ((StreamConfig.clientFeatures & LI_FF_COMBINED_DISPLAY_V1) &&
+            (SunshineFeatureFlags & LI_FF_COMBINED_DISPLAY_V1)) {
+            uint32_t combinedWidth, combinedHeight;
+            if (parseSdpAttributeToUInt(response.payload, "x-ss-display.width", &combinedWidth) &&
+                parseSdpAttributeToUInt(response.payload, "x-ss-display.height", &combinedHeight) &&
+                combinedWidth > 0 && combinedWidth <= INT32_MAX &&
+                combinedHeight > 0 && combinedHeight <= INT32_MAX) {
+                StreamConfig.width = (int)combinedWidth;
+                StreamConfig.height = (int)combinedHeight;
+                Limelog("Negotiated combined host desktop: %ux%u\n", combinedWidth, combinedHeight);
+            }
+            else {
+                Limelog("Host did not provide valid combined-display dimensions\n");
+                SunshineFeatureFlags &= ~LI_FF_COMBINED_DISPLAY_V1;
+            }
+        }
+
         // Parse the Opus surround parameters out of the RTSP DESCRIBE response.
         ret = parseOpusConfigurations(&response);
         if (ret != 0) {

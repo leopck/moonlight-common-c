@@ -87,7 +87,8 @@ extern uint32_t EncryptionFeaturesEnabled;
 // Client feature flags for x-ml-general.featureFlags SDP attribute
 #define ML_FF_FEC_STATUS 0x01 // Client sends SS_FRAME_FEC_STATUS for frame losses
 #define ML_FF_SESSION_ID_V1 0x02 // Client supports X-SS-Ping-Payload and X-SS-Connect-Data
-
+#define ML_FF_CLIPBOARD_V1 0x04 // Client supports native clipboard transfers
+#define ML_FF_COMBINED_DISPLAY_V1 0x08 // Client supports one combined virtual-desktop stream
 #define UDP_RECV_POLL_TIMEOUT_MS 100
 
 // At this value or above, we will request high quality audio unless CAPABILITY_SLOW_OPUS_DECODER

@@ -202,6 +202,18 @@ void PltUnlockMutex(PLT_MUTEX* mutex) {
 #endif
 }
 
+bool PltIsCurrentThread(PLT_THREAD* thread) {
+#if defined(LC_WINDOWS)
+    return GetCurrentThreadId() == GetThreadId(thread->handle);
+#elif defined(__WIIU__)
+    return OSGetCurrentThread() == &thread->thread;
+#elif defined(__3DS__)
+    return threadGetCurrent() == thread->thread;
+#else
+    return pthread_equal(pthread_self(), thread->thread) != 0;
+#endif
+}
+
 void PltJoinThread(PLT_THREAD* thread) {
     LC_ASSERT(activeThreads-- > 0);
 

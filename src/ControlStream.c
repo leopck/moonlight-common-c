@@ -1,4 +1,9 @@
 #include "Limelight-internal.h"
+#if defined(LC_WINDOWS) && !defined(NXDK)
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -94,9 +99,35 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
             uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
         } dsAdaptiveTrigger;
+        struct {
+            uint32_t formatId;
+            uint64_t totalBytes;
+            int fd;
+        } clipboard;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
+
+typedef struct _QUEUED_CLIPBOARD_SEND {
+    uint32_t transferId;
+    uint32_t formatId;
+    uint64_t totalBytes;
+    int fd;
+    uint64_t ackedOffset;
+    uint64_t sentOffset;
+    bool abortRequested;
+    LINKED_BLOCKING_QUEUE_ENTRY entry;
+} QUEUED_CLIPBOARD_SEND, *PQUEUED_CLIPBOARD_SEND;
+
+typedef struct _CLIPBOARD_RECEIVE_STATE {
+    FILE* file;
+    uint32_t transferId;
+    uint32_t formatId;
+    uint64_t totalBytes;
+    uint64_t receivedBytes;
+    uint64_t lastAckedBytes;
+    bool discarding;
+} CLIPBOARD_RECEIVE_STATE, *PCLIPBOARD_RECEIVE_STATE;
 
 static SOCKET ctlSock = INVALID_SOCKET;
 static ENetHost* client;
@@ -109,6 +140,8 @@ static PLT_THREAD invalidateRefFramesThread;
 static PLT_THREAD requestIdrFrameThread;
 static PLT_THREAD controlReceiveThread;
 static PLT_THREAD asyncCallbackThread;
+static PLT_THREAD clipboardSendThread;
+static bool clipboardSendThreadStarted;
 static uint32_t lastGoodFrame;
 static uint32_t lastSeenFrame;
 static bool stopping;
@@ -132,6 +165,16 @@ static atomic_uint lastEnetRttVariance;
 static LINKED_BLOCKING_QUEUE referenceFrameControlQueue;
 static LINKED_BLOCKING_QUEUE frameFecStatusQueue;
 static LINKED_BLOCKING_QUEUE asyncCallbackQueue;
+static LINKED_BLOCKING_QUEUE clipboardSendQueue;
+static PLT_MUTEX clipboardSenderMutex;
+static PLT_COND clipboardSenderCond;
+static PQUEUED_CLIPBOARD_SEND activeClipboardSend;
+static CLIPBOARD_RECEIVE_STATE clipboardReceive;
+static uint64_t clipboardQueuedBytes;
+static uint32_t nextClipboardTransferId;
+static bool clipboardNegotiated;
+static atomic_bool asyncCallbackStopFromCallback;
+static atomic_bool clipboardStopping;
 static PLT_EVENT idrFrameRequiredEvent;
 
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
@@ -155,6 +198,23 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_SET_MOTION_EVENT 10
 #define IDX_SET_RGB_LED 11
 #define IDX_DS_ADAPTIVE_TRIGGERS 12
+
+#define IDX_CLIPBOARD_DATA 13
+
+#define CLIPBOARD_CONTROL_PTYPE 0x5505
+#define CLIPBOARD_PROTOCOL_VERSION 1
+#define CLIPBOARD_FLAG_START 0x01
+#define CLIPBOARD_FLAG_END 0x02
+#define CLIPBOARD_FLAG_ACK 0x04
+#define CLIPBOARD_FLAG_ABORT 0x08
+#define CLIPBOARD_HEADER_SIZE 28 // 2 + 2 + 4 + 4 + 8 + 8
+#define CLIPBOARD_MAX_CHUNK_DATA_SIZE (16 * 1024)
+#define CLIPBOARD_ACK_INTERVAL (256 * 1024)
+#define CLIPBOARD_MAX_FLIGHT_BYTES (1024 * 1024)
+#define CLIPBOARD_MAX_QUEUED_TRANSFERS 2
+#define CLIPBOARD_MAX_QUEUED_BYTES (32ULL * 1024ULL * 1024ULL * 1024ULL)
+#define CLIPBOARD_SNAPSHOT_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define CLIPBOARD_ARCHIVE_MAX_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -316,6 +376,42 @@ static bool supportsIdrFrameRequest;
 #define LOSS_REPORT_INTERVAL_MS 50
 #define PERIODIC_PING_INTERVAL_MS 100
 
+static void closeClipboardFd(int fd) {
+    if (fd >= 0) {
+#if defined(LC_WINDOWS) && !defined(NXDK)
+        _close(fd);
+#else
+        close(fd);
+#endif
+    }
+}
+
+static void freeClipboardSendLbqList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
+    PLINKED_BLOCKING_QUEUE_ENTRY nextEntry;
+
+    while (entry != NULL) {
+        PQUEUED_CLIPBOARD_SEND transfer = (PQUEUED_CLIPBOARD_SEND)entry->data;
+        nextEntry = entry->flink;
+        closeClipboardFd(transfer->fd);
+        free(transfer);
+        entry = nextEntry;
+    }
+}
+
+static void freeAsyncCallbackLbqList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
+    PLINKED_BLOCKING_QUEUE_ENTRY nextEntry;
+
+    while (entry != NULL) {
+        PQUEUED_ASYNC_CALLBACK queuedCb = (PQUEUED_ASYNC_CALLBACK)entry->data;
+        nextEntry = entry->flink;
+        if (queuedCb->typeIndex == IDX_CLIPBOARD_DATA) {
+            closeClipboardFd(queuedCb->data.clipboard.fd);
+        }
+        free(queuedCb);
+        entry = nextEntry;
+    }
+}
+
 // Initializes the control stream
 int initializeControlStream(void) {
     stopping = false;
@@ -323,10 +419,25 @@ int initializeControlStream(void) {
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
     LbqInitializeLinkedBlockingQueue(&frameFecStatusQueue, 8); // Limits number of frame status reports per periodic ping interval
     LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 30);
+    LbqInitializeLinkedBlockingQueue(&clipboardSendQueue, CLIPBOARD_MAX_QUEUED_TRANSFERS);
     PltCreateMutex(&enetMutex);
     PltCreateMutex(&hdrMutex);
+    PltCreateMutex(&clipboardSenderMutex);
+    PltCreateConditionVariable(&clipboardSenderCond, &clipboardSenderMutex);
 
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
+    clipboardNegotiated = IS_SUNSHINE() &&
+                          ((StreamConfig.clientFeatures & LI_FF_CLIPBOARD_V1) != 0) &&
+                          ((SunshineFeatureFlags & LI_FF_CLIPBOARD_V1) != 0) &&
+                          ((EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0) &&
+                          encryptedControlStream;
+    clipboardSendThreadStarted = false;
+    clipboardQueuedBytes = 0;
+    nextClipboardTransferId = 1;
+    activeClipboardSend = NULL;
+    memset(&clipboardReceive, 0, sizeof(clipboardReceive));
+    atomic_store_explicit(&clipboardStopping, false, memory_order_relaxed);
+    atomic_store_explicit(&asyncCallbackStopFromCallback, false, memory_order_relaxed);
 
     if (AppVersionQuad[0] == 3) {
         packetTypes = (short*)packetTypesGen3;
@@ -396,15 +507,24 @@ static void freeBasicLbqList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
 // Cleans up control stream
 void destroyControlStream(void) {
     LC_ASSERT(stopping);
+    LC_ASSERT(activeClipboardSend == NULL);
     PltDestroyCryptoContext(encryptionCtx);
     PltDestroyCryptoContext(decryptionCtx);
     PltCloseEvent(&idrFrameRequiredEvent);
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&referenceFrameControlQueue));
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&frameFecStatusQueue));
-    freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&asyncCallbackQueue));
+    freeAsyncCallbackLbqList(LbqDestroyLinkedBlockingQueue(&asyncCallbackQueue));
+    freeClipboardSendLbqList(LbqDestroyLinkedBlockingQueue(&clipboardSendQueue));
+    if (clipboardReceive.file != NULL) {
+        fclose(clipboardReceive.file);
+        clipboardReceive.file = NULL;
+    }
 
+    PltDeleteConditionVariable(&clipboardSenderCond);
+    PltDeleteMutex(&clipboardSenderMutex);
     PltDeleteMutex(&hdrMutex);
     PltDeleteMutex(&enetMutex);
+    clipboardNegotiated = false;
 }
 
 static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) {
@@ -1199,6 +1319,12 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.dsAdaptiveTrigger.left,
                                                   queuedCb->data.dsAdaptiveTrigger.right);
             break;
+        case IDX_CLIPBOARD_DATA:
+            ListenerCallbacks.clipboardReceived(queuedCb->data.clipboard.formatId,
+                                                queuedCb->data.clipboard.totalBytes,
+                                                queuedCb->data.clipboard.fd);
+            // Ownership of the descriptor passed to the client callback.
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1206,6 +1332,9 @@ static void asyncCallbackThreadFunc(void* context) {
         }
 
         free(queuedCb);
+        if (atomic_load_explicit(&asyncCallbackStopFromCallback, memory_order_acquire)) {
+            return;
+        }
     }
 }
 
@@ -1287,6 +1416,530 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
     if (err != LBQ_SUCCESS) {
         Limelog("Failed to queue async callback: %d\n", err);
         free(queuedCb);
+    }
+}
+
+static void clipboardWriteLe16(unsigned char* dest, uint16_t value) {
+    dest[0] = (unsigned char)value;
+    dest[1] = (unsigned char)(value >> 8);
+}
+
+static void clipboardWriteLe32(unsigned char* dest, uint32_t value) {
+    dest[0] = (unsigned char)value;
+    dest[1] = (unsigned char)(value >> 8);
+    dest[2] = (unsigned char)(value >> 16);
+    dest[3] = (unsigned char)(value >> 24);
+}
+
+static void clipboardWriteLe64(unsigned char* dest, uint64_t value) {
+    for (int i = 0; i < 8; i++) {
+        dest[i] = (unsigned char)(value >> (i * 8));
+    }
+}
+
+static uint16_t clipboardReadLe16(const unsigned char* src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static uint32_t clipboardReadLe32(const unsigned char* src) {
+    return (uint32_t)src[0] |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static uint64_t clipboardReadLe64(const unsigned char* src) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; i++) {
+        value |= (uint64_t)src[i] << (i * 8);
+    }
+    return value;
+}
+
+static bool clipboardFormatSizeValid(uint32_t formatId, uint64_t totalBytes) {
+    if (formatId == LI_CLIPBOARD_FORMAT_SNAPSHOT) {
+        return totalBytes <= CLIPBOARD_SNAPSHOT_MAX_BYTES;
+    }
+    else if (formatId == LI_CLIPBOARD_FORMAT_EXPLORER_ARCHIVE) {
+        return totalBytes <= CLIPBOARD_ARCHIVE_MAX_BYTES;
+    }
+    else {
+        return false;
+    }
+}
+
+static bool sendClipboardControl(uint16_t flags, uint32_t transferId, uint32_t formatId,
+                                 uint64_t totalBytes, uint64_t chunkOffset,
+                                 const unsigned char* data, size_t dataLength) {
+    unsigned char payload[CLIPBOARD_HEADER_SIZE + CLIPBOARD_MAX_CHUNK_DATA_SIZE];
+
+    LC_ASSERT(dataLength <= CLIPBOARD_MAX_CHUNK_DATA_SIZE);
+    LC_ASSERT(clipboardNegotiated);
+
+    clipboardWriteLe16(payload, CLIPBOARD_PROTOCOL_VERSION);
+    clipboardWriteLe16(payload + 2, flags);
+    clipboardWriteLe32(payload + 4, transferId);
+    clipboardWriteLe32(payload + 8, formatId);
+    clipboardWriteLe64(payload + 12, totalBytes);
+    clipboardWriteLe64(payload + 20, chunkOffset);
+    if (dataLength != 0) {
+        memcpy(payload + CLIPBOARD_HEADER_SIZE, data, dataLength);
+    }
+
+    // Clipboard deliberately uses only the ordinary encrypted envelope. The
+    // maximum chunk fits comfortably below its 16-bit plaintext length limit.
+    return sendMessageEnet(CLIPBOARD_CONTROL_PTYPE,
+                           CLIPBOARD_HEADER_SIZE + (unsigned int)dataLength,
+                           payload, CTRL_CHANNEL_GENERIC,
+                           ENET_PACKET_FLAG_RELIABLE, false);
+}
+
+static int readClipboardFd(int fd, unsigned char* buffer, unsigned int length) {
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    return _read(fd, buffer, length);
+#else
+    ssize_t bytesRead;
+    do {
+        bytesRead = read(fd, buffer, length);
+    } while (bytesRead < 0 && errno == EINTR);
+    return (int)bytesRead;
+#endif
+}
+
+static bool clipboardSendCancelledLocked(PQUEUED_CLIPBOARD_SEND transfer) {
+    return transfer->abortRequested ||
+           atomic_load_explicit(&clipboardStopping, memory_order_acquire);
+}
+
+static bool waitClipboardSendWindow(PQUEUED_CLIPBOARD_SEND transfer, size_t dataLength) {
+    bool allowed;
+
+    PltLockMutex(&clipboardSenderMutex);
+    while (!clipboardSendCancelledLocked(transfer) &&
+           transfer->sentOffset - transfer->ackedOffset + dataLength > CLIPBOARD_MAX_FLIGHT_BYTES) {
+        PltWaitForConditionVariable(&clipboardSenderCond, &clipboardSenderMutex);
+    }
+    allowed = !clipboardSendCancelledLocked(transfer);
+    PltUnlockMutex(&clipboardSenderMutex);
+    return allowed;
+}
+
+static bool sendClipboardTransfer(PQUEUED_CLIPBOARD_SEND transfer) {
+    unsigned char data[CLIPBOARD_MAX_CHUNK_DATA_SIZE];
+    uint64_t offset = 0;
+    bool success = false;
+    bool sendAbort = false;
+
+    for (;;) {
+        uint64_t remaining = transfer->totalBytes - offset;
+        size_t dataLength = (size_t)MIN(remaining, CLIPBOARD_MAX_CHUNK_DATA_SIZE);
+        uint16_t flags = 0;
+
+        if (remaining == 0 && transfer->totalBytes != 0) {
+            break;
+        }
+
+        if (!waitClipboardSendWindow(transfer, dataLength)) {
+            break;
+        }
+
+        if (dataLength != 0 && readClipboardFd(transfer->fd, data, (unsigned int)dataLength) != (int)dataLength) {
+            sendAbort = true;
+            break;
+        }
+
+        if (offset == 0) {
+            flags |= CLIPBOARD_FLAG_START;
+        }
+        if (offset + dataLength == transfer->totalBytes) {
+            flags |= CLIPBOARD_FLAG_END;
+        }
+
+        PltLockMutex(&clipboardSenderMutex);
+        if (clipboardSendCancelledLocked(transfer)) {
+            PltUnlockMutex(&clipboardSenderMutex);
+            break;
+        }
+
+        // Publish the new flight bytes before enqueueing the packet. The host
+        // can otherwise ACK on the receive thread before we update this value.
+        transfer->sentOffset = offset + dataLength;
+        PltUnlockMutex(&clipboardSenderMutex);
+
+        if (!sendClipboardControl(flags, transfer->transferId, transfer->formatId,
+                                  transfer->totalBytes, offset, data, dataLength)) {
+            break;
+        }
+
+        offset += dataLength;
+        if (flags & CLIPBOARD_FLAG_END) {
+            PltLockMutex(&clipboardSenderMutex);
+            while (!clipboardSendCancelledLocked(transfer) &&
+                   transfer->ackedOffset != transfer->totalBytes) {
+                PltWaitForConditionVariable(&clipboardSenderCond, &clipboardSenderMutex);
+            }
+            success = !clipboardSendCancelledLocked(transfer);
+            PltUnlockMutex(&clipboardSenderMutex);
+            break;
+        }
+    }
+
+    if (sendAbort && !atomic_load_explicit(&clipboardStopping, memory_order_acquire)) {
+        sendClipboardControl(CLIPBOARD_FLAG_ABORT, transfer->transferId, transfer->formatId,
+                             transfer->totalBytes, offset, NULL, 0);
+    }
+
+    return success;
+}
+
+static void clipboardSendThreadFunc(void* context) {
+    PQUEUED_CLIPBOARD_SEND transfer;
+
+    while (LbqWaitForQueueElement(&clipboardSendQueue, (void**)&transfer) == LBQ_SUCCESS) {
+        PltLockMutex(&clipboardSenderMutex);
+        LC_ASSERT(clipboardQueuedBytes >= transfer->totalBytes);
+        clipboardQueuedBytes -= transfer->totalBytes;
+        transfer->ackedOffset = 0;
+        transfer->sentOffset = 0;
+        transfer->abortRequested = false;
+        activeClipboardSend = transfer;
+        PltUnlockMutex(&clipboardSenderMutex);
+
+        sendClipboardTransfer(transfer);
+
+        PltLockMutex(&clipboardSenderMutex);
+        LC_ASSERT(activeClipboardSend == transfer);
+        activeClipboardSend = NULL;
+        PltBroadcastConditionVariable(&clipboardSenderCond);
+        PltUnlockMutex(&clipboardSenderMutex);
+
+        closeClipboardFd(transfer->fd);
+        free(transfer);
+    }
+}
+
+int LiSendClipboardData(uint32_t formatId, uint64_t totalBytes, int fd) {
+    PQUEUED_CLIPBOARD_SEND transfer;
+    int err;
+
+    if (!clipboardNegotiated ||
+        atomic_load_explicit(&clipboardStopping, memory_order_acquire)) {
+        closeClipboardFd(fd);
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (fd < 0 || !clipboardFormatSizeValid(formatId, totalBytes)) {
+        closeClipboardFd(fd);
+        return -1;
+    }
+
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    if (_setmode(fd, _O_BINARY) == -1) {
+        closeClipboardFd(fd);
+        return -1;
+    }
+#endif
+
+    transfer = (PQUEUED_CLIPBOARD_SEND)malloc(sizeof(*transfer));
+    if (transfer == NULL) {
+        closeClipboardFd(fd);
+        return -1;
+    }
+
+    memset(transfer, 0, sizeof(*transfer));
+    transfer->formatId = formatId;
+    transfer->totalBytes = totalBytes;
+    transfer->fd = fd;
+
+    PltLockMutex(&clipboardSenderMutex);
+    if (atomic_load_explicit(&clipboardStopping, memory_order_acquire) ||
+        LbqGetItemCount(&clipboardSendQueue) >= CLIPBOARD_MAX_QUEUED_TRANSFERS ||
+        totalBytes > CLIPBOARD_MAX_QUEUED_BYTES - clipboardQueuedBytes) {
+        PltUnlockMutex(&clipboardSenderMutex);
+        closeClipboardFd(fd);
+        free(transfer);
+        return -1;
+    }
+
+    transfer->transferId = nextClipboardTransferId;
+    nextClipboardTransferId += 2;
+    err = LbqOfferQueueItem(&clipboardSendQueue, transfer, &transfer->entry);
+    if (err == LBQ_SUCCESS) {
+        clipboardQueuedBytes += totalBytes;
+    }
+    PltUnlockMutex(&clipboardSenderMutex);
+
+    if (err != LBQ_SUCCESS) {
+        closeClipboardFd(fd);
+        free(transfer);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int queueClipboardReceivedCallback(uint32_t formatId, uint64_t totalBytes, int fd) {
+    PQUEUED_ASYNC_CALLBACK queuedCb = (PQUEUED_ASYNC_CALLBACK)malloc(sizeof(*queuedCb));
+
+    if (queuedCb == NULL) {
+        closeClipboardFd(fd);
+        return 0;
+    }
+
+    memset(queuedCb, 0, sizeof(*queuedCb));
+    queuedCb->typeIndex = IDX_CLIPBOARD_DATA;
+    queuedCb->data.clipboard.formatId = formatId;
+    queuedCb->data.clipboard.totalBytes = totalBytes;
+    queuedCb->data.clipboard.fd = fd;
+
+    if (LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry) != LBQ_SUCCESS) {
+        closeClipboardFd(fd);
+        free(queuedCb);
+        return 0;
+    }
+    return 1;
+}
+
+static void sendClipboardAckMessage(uint32_t transferId, uint32_t formatId,
+                                    uint64_t totalBytes, uint64_t receivedBytes) {
+    sendClipboardControl(CLIPBOARD_FLAG_ACK, transferId, formatId,
+                         totalBytes, receivedBytes, NULL, 0);
+}
+
+static void resetClipboardReceive(void) {
+    if (clipboardReceive.file != NULL) {
+        fclose(clipboardReceive.file);
+    }
+    memset(&clipboardReceive, 0, sizeof(clipboardReceive));
+}
+
+static void failClipboardReceive(uint32_t transferId, uint32_t formatId,
+                                 uint64_t totalBytes, bool endReached) {
+    resetClipboardReceive();
+    clipboardReceive.transferId = transferId;
+    clipboardReceive.formatId = formatId;
+    clipboardReceive.totalBytes = totalBytes;
+    clipboardReceive.discarding = !endReached;
+    sendClipboardControl(CLIPBOARD_FLAG_ABORT, transferId, formatId,
+                         totalBytes, 0, NULL, 0);
+}
+
+static void handleClipboardAbort(uint32_t transferId, uint32_t formatId) {
+    if ((clipboardReceive.file != NULL || clipboardReceive.discarding) &&
+        clipboardReceive.transferId == transferId &&
+        clipboardReceive.formatId == formatId) {
+        resetClipboardReceive();
+    }
+
+    PltLockMutex(&clipboardSenderMutex);
+    if (activeClipboardSend != NULL &&
+        activeClipboardSend->transferId == transferId &&
+        activeClipboardSend->formatId == formatId) {
+        activeClipboardSend->abortRequested = true;
+        PltBroadcastConditionVariable(&clipboardSenderCond);
+    }
+    PltUnlockMutex(&clipboardSenderMutex);
+}
+
+static void handleClipboardAck(uint32_t transferId, uint32_t formatId,
+                               uint64_t totalBytes, uint64_t ackedOffset) {
+    PltLockMutex(&clipboardSenderMutex);
+    if (activeClipboardSend != NULL &&
+        activeClipboardSend->transferId == transferId &&
+        activeClipboardSend->formatId == formatId &&
+        activeClipboardSend->totalBytes == totalBytes &&
+        ackedOffset >= activeClipboardSend->ackedOffset &&
+        ackedOffset <= activeClipboardSend->sentOffset) {
+        if (ackedOffset != activeClipboardSend->ackedOffset) {
+            activeClipboardSend->ackedOffset = ackedOffset;
+            PltBroadcastConditionVariable(&clipboardSenderCond);
+        }
+    }
+    PltUnlockMutex(&clipboardSenderMutex);
+}
+
+static int completeClipboardReceive(void) {
+    int fd;
+
+    if (fflush(clipboardReceive.file) != 0 || ferror(clipboardReceive.file) ||
+        fseek(clipboardReceive.file, 0, SEEK_SET) != 0) {
+        return -1;
+    }
+
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    fd = _dup(_fileno(clipboardReceive.file));
+#else
+    fd = dup(fileno(clipboardReceive.file));
+#endif
+    if (fd < 0) {
+        return -1;
+    }
+
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    if (_setmode(fd, _O_BINARY) == -1) {
+        closeClipboardFd(fd);
+        return -1;
+    }
+#endif
+
+    // dup() shares the file position on both POSIX and Windows. Seek the
+    // duplicate explicitly to uphold the public callback contract.
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    if (_lseeki64(fd, 0, SEEK_SET) != 0) {
+#else
+    if (lseek(fd, (off_t)0, SEEK_SET) != (off_t)0) {
+#endif
+        closeClipboardFd(fd);
+        return -1;
+    }
+
+    FILE* file = clipboardReceive.file;
+    clipboardReceive.file = NULL;
+    if (fclose(file) != 0) {
+        closeClipboardFd(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+static void handleClipboardPacket(const unsigned char* payload, size_t payloadLength) {
+    uint16_t version;
+    uint16_t flags;
+    uint32_t transferId;
+    uint32_t formatId;
+    uint64_t totalBytes;
+    uint64_t chunkOffset;
+    const unsigned char* data;
+    size_t dataLength;
+
+    if (!clipboardNegotiated) {
+        return;
+    }
+    if (payloadLength < CLIPBOARD_HEADER_SIZE) {
+        failClipboardReceive(0, 0, 0, false);
+        return;
+    }
+
+    version = clipboardReadLe16(payload);
+    flags = clipboardReadLe16(payload + 2);
+    transferId = clipboardReadLe32(payload + 4);
+    formatId = clipboardReadLe32(payload + 8);
+    totalBytes = clipboardReadLe64(payload + 12);
+    chunkOffset = clipboardReadLe64(payload + 20);
+    data = payload + CLIPBOARD_HEADER_SIZE;
+    dataLength = payloadLength - CLIPBOARD_HEADER_SIZE;
+
+    if (version != CLIPBOARD_PROTOCOL_VERSION) {
+        if (!(flags & (CLIPBOARD_FLAG_ACK | CLIPBOARD_FLAG_ABORT))) {
+            failClipboardReceive(transferId, formatId, totalBytes,
+                                 (flags & CLIPBOARD_FLAG_END) != 0);
+        }
+        return;
+    }
+
+    if (flags & CLIPBOARD_FLAG_ABORT) {
+        if (flags == CLIPBOARD_FLAG_ABORT && dataLength == 0) {
+            handleClipboardAbort(transferId, formatId);
+        }
+        return;
+    }
+
+    if (flags & CLIPBOARD_FLAG_ACK) {
+        if (flags == CLIPBOARD_FLAG_ACK && dataLength == 0) {
+            handleClipboardAck(transferId, formatId, totalBytes, chunkOffset);
+        }
+        return;
+    }
+
+    if ((flags & ~(CLIPBOARD_FLAG_START | CLIPBOARD_FLAG_END)) != 0 ||
+        dataLength > CLIPBOARD_MAX_CHUNK_DATA_SIZE) {
+        failClipboardReceive(transferId, formatId, totalBytes,
+                             (flags & CLIPBOARD_FLAG_END) != 0);
+        return;
+    }
+
+    if (!(flags & CLIPBOARD_FLAG_START) && clipboardReceive.discarding) {
+        if (flags & CLIPBOARD_FLAG_END) {
+            resetClipboardReceive();
+        }
+        return;
+    }
+
+    if (flags & CLIPBOARD_FLAG_START) {
+        // A new START always supersedes an active or damaged transfer.
+        resetClipboardReceive();
+        clipboardReceive.transferId = transferId;
+        clipboardReceive.formatId = formatId;
+        clipboardReceive.totalBytes = totalBytes;
+
+        if (chunkOffset != 0 || !clipboardFormatSizeValid(formatId, totalBytes)) {
+            failClipboardReceive(transferId, formatId, totalBytes,
+                                 (flags & CLIPBOARD_FLAG_END) != 0);
+            return;
+        }
+
+        clipboardReceive.file = tmpfile();
+        if (clipboardReceive.file == NULL) {
+            failClipboardReceive(transferId, formatId, totalBytes,
+                                 (flags & CLIPBOARD_FLAG_END) != 0);
+            return;
+        }
+    }
+    else if (clipboardReceive.file == NULL) {
+        failClipboardReceive(transferId, formatId, totalBytes,
+                             (flags & CLIPBOARD_FLAG_END) != 0);
+        return;
+    }
+
+    if (clipboardReceive.transferId != transferId ||
+        clipboardReceive.formatId != formatId ||
+        clipboardReceive.totalBytes != totalBytes ||
+        clipboardReceive.receivedBytes != chunkOffset ||
+        chunkOffset > totalBytes ||
+        dataLength > totalBytes - chunkOffset) {
+        failClipboardReceive(transferId, formatId, totalBytes,
+                             (flags & CLIPBOARD_FLAG_END) != 0);
+        return;
+    }
+
+    if (dataLength != 0 &&
+        fwrite(data, 1, dataLength, clipboardReceive.file) != dataLength) {
+        failClipboardReceive(transferId, formatId, totalBytes,
+                             (flags & CLIPBOARD_FLAG_END) != 0);
+        return;
+    }
+
+    clipboardReceive.receivedBytes = chunkOffset + dataLength;
+
+    if (flags & CLIPBOARD_FLAG_END) {
+        uint64_t callbackTotalBytes = clipboardReceive.totalBytes;
+        uint32_t callbackFormatId = clipboardReceive.formatId;
+        int callbackFd;
+
+        if (clipboardReceive.receivedBytes != clipboardReceive.totalBytes) {
+            failClipboardReceive(transferId, formatId, totalBytes, true);
+            return;
+        }
+
+        callbackFd = completeClipboardReceive();
+        if (callbackFd < 0) {
+            failClipboardReceive(transferId, formatId, totalBytes, true);
+            return;
+        }
+
+        if (queueClipboardReceivedCallback(callbackFormatId, callbackTotalBytes, callbackFd)) {
+            sendClipboardAckMessage(transferId, formatId, totalBytes, callbackTotalBytes);
+            resetClipboardReceive();
+        }
+        else {
+            failClipboardReceive(transferId, formatId, totalBytes, true);
+        }
+    }
+    else if (clipboardReceive.receivedBytes - clipboardReceive.lastAckedBytes >= CLIPBOARD_ACK_INTERVAL) {
+        sendClipboardAckMessage(transferId, formatId, totalBytes,
+                                clipboardReceive.receivedBytes);
+        clipboardReceive.lastAckedBytes = clipboardReceive.receivedBytes;
     }
 }
 
@@ -1432,6 +2085,13 @@ static void controlReceiveThreadFunc(void* context) {
 
                     // We need to byteswap the unsealed header too
                     ctlHdr->type = LE16(ctlHdr->type);
+                    if (ctlHdr->type == CLIPBOARD_CONTROL_PTYPE) {
+                        handleClipboardPacket((const unsigned char*)(ctlHdr + 1),
+                                              packetLength - (int)sizeof(*ctlHdr));
+                        free(ctlHdr);
+                        enet_packet_destroy(event.packet);
+                        continue;
+                    }
                 }
                 else if (ctlHdr->type == 0x0002) {
                     PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encHdr;
@@ -1860,6 +2520,14 @@ static void requestIdrFrameFunc(void* context) {
 // Stops the control stream
 int stopControlStream(void) {
     stopping = true;
+    atomic_store_explicit(&clipboardStopping, true, memory_order_release);
+    LbqSignalQueueShutdown(&clipboardSendQueue);
+    PltLockMutex(&clipboardSenderMutex);
+    if (activeClipboardSend != NULL) {
+        activeClipboardSend->abortRequested = true;
+    }
+    PltBroadcastConditionVariable(&clipboardSenderCond);
+    PltUnlockMutex(&clipboardSenderMutex);
     LbqSignalQueueShutdown(&referenceFrameControlQueue);
     LbqSignalQueueShutdown(&frameFecStatusQueue);
     LbqSignalQueueDrain(&asyncCallbackQueue);
@@ -1876,11 +2544,29 @@ int stopControlStream(void) {
     PltInterruptThread(&requestIdrFrameThread);
     PltInterruptThread(&controlReceiveThread);
     PltInterruptThread(&asyncCallbackThread);
+    if (clipboardSendThreadStarted) {
+        PltInterruptThread(&clipboardSendThread);
+    }
 
     PltJoinThread(&lossStatsThread);
     PltJoinThread(&requestIdrFrameThread);
     PltJoinThread(&controlReceiveThread);
-    PltJoinThread(&asyncCallbackThread);
+    if (clipboardSendThreadStarted) {
+        PltJoinThread(&clipboardSendThread);
+        clipboardSendThreadStarted = false;
+    }
+    if (PltIsCurrentThread(&asyncCallbackThread)) {
+        // A clipboard callback may call LiStopConnection(). Do not join the
+        // callback thread from itself or touch its queue after it is destroyed.
+        atomic_store_explicit(&asyncCallbackStopFromCallback, true, memory_order_release);
+        PltDetachThread(&asyncCallbackThread);
+    }
+    else {
+        PltJoinThread(&asyncCallbackThread);
+    }
+    freeClipboardSendLbqList(LbqFlushQueueItems(&clipboardSendQueue));
+    clipboardQueuedBytes = 0;
+    resetClipboardReceive();
 
     // We will only have an RFI thread if RFI is enabled
     if (isReferenceFrameInvalidationEnabled()) {
@@ -2294,6 +2980,16 @@ int startControlStream(void) {
 
             return err;
         }
+    }
+
+    if (clipboardNegotiated) {
+        err = PltCreateThread("ClipboardSend", clipboardSendThreadFunc, NULL, &clipboardSendThread);
+        if (err != 0) {
+            ConnectionInterrupted = true;
+            stopControlStream();
+            return err;
+        }
+        clipboardSendThreadStarted = true;
     }
 
     return 0;

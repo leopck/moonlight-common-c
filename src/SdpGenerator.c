@@ -271,6 +271,12 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
     if (IS_SUNSHINE()) {
         // Send client feature flags to Sunshine hosts
         uint32_t moonlightFeatureFlags = ML_FF_FEC_STATUS | ML_FF_SESSION_ID_V1;
+        if (StreamConfig.clientFeatures & LI_FF_CLIPBOARD_V1) {
+            moonlightFeatureFlags |= ML_FF_CLIPBOARD_V1;
+        }
+        if (StreamConfig.clientFeatures & LI_FF_COMBINED_DISPLAY_V1) {
+            moonlightFeatureFlags |= ML_FF_COMBINED_DISPLAY_V1;
+        }
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
 
