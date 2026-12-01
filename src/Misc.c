@@ -159,3 +159,13 @@ uint32_t LiGetHostFeatureFlags(void) {
 void LiSetLoggingCallback(LiLogMessage logCallback) {
     LogMessageCb = logCallback;
 }
+
+bool LiGetCurrentStreamDimensions(int* width, int* height) {
+    if (width == NULL || height == NULL || StreamConfig.width <= 0 || StreamConfig.height <= 0) {
+        return false;
+    }
+
+    *width = StreamConfig.width;
+    *height = StreamConfig.height;
+    return true;
+}
