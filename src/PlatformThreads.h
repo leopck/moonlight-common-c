@@ -58,6 +58,7 @@ void PltUnlockMutex(PLT_MUTEX* mutex);
 int PltCreateThread(const char* name, ThreadEntry entry, void* context, PLT_THREAD* thread);
 void PltInterruptThread(PLT_THREAD* thread);
 bool PltIsThreadInterrupted(PLT_THREAD* thread);
+bool PltIsCurrentThread(PLT_THREAD* thread);
 void PltJoinThread(PLT_THREAD* thread);
 void PltDetachThread(PLT_THREAD* thread);
 
