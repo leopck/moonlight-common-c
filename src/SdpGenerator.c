@@ -144,10 +144,14 @@ static PSDP_OPTION getAttributesList(void) {
     if (IS_SUNSHINE()) {
         // Send client feature flags to Sunshine hosts
         uint32_t moonlightFeatureFlags = ML_FF_FEC_STATUS | ML_FF_SESSION_ID_V1;
-        if (StreamConfig.clientFeatures & LI_FF_CLIPBOARD_V1) {
+        if ((StreamConfig.clientFeatures & LI_FF_CLIPBOARD_V1) &&
+            (SunshineFeatureFlags & LI_FF_CLIPBOARD_V1) &&
+            (EncryptionFeaturesSupported & SS_ENC_CONTROL_V2) &&
+            APP_VERSION_AT_LEAST(7, 1, 431)) {
             moonlightFeatureFlags |= ML_FF_CLIPBOARD_V1;
         }
-        if (StreamConfig.clientFeatures & LI_FF_COMBINED_DISPLAY_V1) {
+        if ((StreamConfig.clientFeatures & LI_FF_COMBINED_DISPLAY_V1) &&
+            (SunshineFeatureFlags & LI_FF_COMBINED_DISPLAY_V1)) {
             moonlightFeatureFlags |= ML_FF_COMBINED_DISPLAY_V1;
         }
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
