@@ -879,27 +879,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             goto Exit;
         }
 
-        NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
-                                                  serverInfo->serverCodecModeSupport, response.payload);
-        if (NegotiatedVideoFormat == 0) {
-            Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
-            ret = -1;
-            freeMessage(&response);
-            goto Exit;
-        }
-
-        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
-                (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
-            Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail!\n");
-        }
-
-        // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
-        ReferenceFrameInvalidationSupported = strstr(response.payload, "x-nv-video[0].refPicInvalidation") != NULL;
-        if (!ReferenceFrameInvalidationSupported) {
-            Limelog("Reference frame invalidation is not supported by this host\n");
-        }
-
-        // Look for the Sunshine feature flags in the SDP attributes
+        // Look for the Sunshine feature flags in the SDP attributes before codec/dimension checks
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.featureFlags", &SunshineFeatureFlags)) {
             SunshineFeatureFlags = 0;
         }
@@ -928,6 +908,26 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                 Limelog("Host did not provide valid combined-display dimensions\n");
                 SunshineFeatureFlags &= ~LI_FF_COMBINED_DISPLAY_V1;
             }
+        }
+
+        NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
+                                                  serverInfo->serverCodecModeSupport, response.payload);
+        if (NegotiatedVideoFormat == 0) {
+            Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
+            ret = -1;
+            freeMessage(&response);
+            goto Exit;
+        }
+
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
+                (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
+            Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail!\n");
+        }
+
+        // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
+        ReferenceFrameInvalidationSupported = strstr(response.payload, "x-nv-video[0].refPicInvalidation") != NULL;
+        if (!ReferenceFrameInvalidationSupported) {
+            Limelog("Reference frame invalidation is not supported by this host\n");
         }
 
         // Parse the Opus surround parameters out of the RTSP DESCRIBE response.
