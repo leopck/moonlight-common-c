@@ -1618,6 +1618,11 @@ static void clipboardSendThreadFunc(void* context) {
     }
 }
 
+bool LiIsClipboardNegotiated(void) {
+    return clipboardNegotiated &&
+           !atomic_load_explicit(&clipboardStopping, memory_order_acquire);
+}
+
 int LiSendClipboardData(uint32_t formatId, uint64_t totalBytes, int fd) {
     PQUEUED_CLIPBOARD_SEND transfer;
     int err;
@@ -1758,6 +1763,58 @@ static void handleClipboardAck(uint32_t transferId, uint32_t formatId,
     PltUnlockMutex(&clipboardSenderMutex);
 }
 
+static FILE* createClipboardTempFile(void) {
+#if defined(LC_WINDOWS) && !defined(NXDK)
+    wchar_t tempDir[MAX_PATH + 1];
+    DWORD len = GetTempPathW(MAX_PATH + 1, tempDir);
+    if (len == 0 || len > MAX_PATH) {
+        return NULL;
+    }
+    static atomic_uint tempSerial = 0;
+    DWORD pid = GetCurrentProcessId();
+    for (unsigned int attempt = 0; attempt < 32; attempt++) {
+        unsigned int seq = atomic_fetch_add_explicit(&tempSerial, 1, memory_order_relaxed);
+        ULONGLONG tick = GetTickCount64();
+        wchar_t path[MAX_PATH + 64];
+        int written = _snwprintf_s(path, sizeof(path) / sizeof(path[0]), _TRUNCATE,
+                                   L"%spcb-rx-%lu-%llx-%u.tmp",
+                                   tempDir, (unsigned long)pid,
+                                   (unsigned long long)tick, seq);
+        if (written <= 0) {
+            return NULL;
+        }
+        HANDLE handle = CreateFileW(path,
+                                    GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL,
+                                    CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                                    NULL);
+        if (handle == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+                continue;
+            }
+            return NULL;
+        }
+        int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(handle);
+            return NULL;
+        }
+        FILE* file = _fdopen(fd, "w+b");
+        if (file == NULL) {
+            _close(fd);
+            return NULL;
+        }
+        return file;
+    }
+    return NULL;
+#else
+    return tmpfile();
+#endif
+}
+
 static int completeClipboardReceive(void) {
     int fd;
 
@@ -1879,7 +1936,7 @@ static void handleClipboardPacket(const unsigned char* payload, size_t payloadLe
             return;
         }
 
-        clipboardReceive.file = tmpfile();
+        clipboardReceive.file = createClipboardTempFile();
         if (clipboardReceive.file == NULL) {
             failClipboardReceive(transferId, formatId, totalBytes,
                                  (flags & CLIPBOARD_FLAG_END) != 0);

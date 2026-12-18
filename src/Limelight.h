@@ -1048,6 +1048,9 @@ uint32_t LiGetHostFeatureFlags(void);
 // Gets the negotiated stream dimensions. Valid after LiStartConnection() returns.
 bool LiGetCurrentStreamDimensions(int* width, int* height);
 
+// Returns true when the active connection negotiated encrypted clipboard v1.
+bool LiIsClipboardNegotiated(void);
+
 // Queues a clipboard transfer from the current position of a readable,
 // seekable file descriptor. The descriptor is owned by common-c on both
 // success and failure, and the caller must not use or close it after calling
