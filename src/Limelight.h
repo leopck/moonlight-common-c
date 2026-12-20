@@ -532,6 +532,11 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // The callback owns it and must close it.
 typedef void(*ConnListenerClipboardReceived)(uint32_t formatId, uint64_t totalBytes, int fd);
 
+// Optional alternative to clipboardReceived for snapshots up to 4 MiB.
+// The data is valid only until the callback returns. Leave this callback
+// NULL to receive all transfers as file descriptors.
+typedef void(*ConnListenerClipboardBufferReceived)(uint32_t format, const void* data, size_t length);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -546,6 +551,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
     ConnListenerClipboardReceived clipboardReceived;
+    ConnListenerClipboardBufferReceived clClipboardBufferReceived;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1074,8 +1080,7 @@ void LiRequestIdrFrame(void);
 #define LI_FF_CLIPBOARD_V1            0x04 // Native clipboard transfers supported
 #define LI_FF_COMBINED_DISPLAY_V1    0x08 // Combined multi-monitor desktop streaming supported
 
-// Clipboard formats supported by LiSendClipboardData() and
-// ConnListenerClipboardReceived().
+// Clipboard formats supported by the clipboard transfer APIs.
 #define LI_CLIPBOARD_FORMAT_SNAPSHOT         1
 #define LI_CLIPBOARD_FORMAT_EXPLORER_ARCHIVE 2
 
@@ -1221,6 +1226,12 @@ bool LiIsClipboardNegotiated(void);
 // this function. Returns 0 when queued, LI_ERR_UNSUPPORTED when clipboard has
 // not been fully negotiated, or -1 for an invalid transfer or a full queue.
 int LiSendClipboardData(uint32_t formatId, uint64_t totalBytes, int fd);
+
+// Queues a copy of a snapshot (up to 64 MiB) or archive (up to 1 GiB).
+// The caller retains the data and may reuse it when this function returns.
+// Data may be NULL only for an empty transfer. Returns the same codes as
+// LiSendClipboardData(), or -1 if the copy cannot be allocated.
+int LiSendClipboardBuffer(uint32_t format, const void* data, size_t length);
 
 #ifdef __cplusplus
 }

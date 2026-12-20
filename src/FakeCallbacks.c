@@ -52,6 +52,8 @@ static void fakeClClipboardReceived(uint32_t formatId, uint64_t totalBytes, int 
 #endif
 }
 
+static void fakeClClipboardBufferReceived(uint32_t format, const void* data, size_t length) {}
+
 static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .stageStarting = fakeClStageStarting,
     .stageComplete = fakeClStageComplete,
@@ -66,6 +68,7 @@ static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .setControllerLED = fakeClSetControllerLED,
     .setAdaptiveTriggers = fakeClSetAdaptiveTriggers,
     .clipboardReceived = fakeClClipboardReceived,
+    .clClipboardBufferReceived = fakeClClipboardBufferReceived,
 };
 
 void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_RENDERER_CALLBACKS* arCallbacks,
@@ -156,5 +159,6 @@ void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_REND
         if ((*clCallbacks)->clipboardReceived == NULL) {
             (*clCallbacks)->clipboardReceived = fakeClClipboardReceived;
         }
+        // Keep clClipboardBufferReceived NULL for clients that only accept files.
     }
 }
