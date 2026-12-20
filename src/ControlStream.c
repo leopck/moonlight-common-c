@@ -191,7 +191,6 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define PAYLOAD_START_B               "\x00"
 #define PAYLOAD_LEN_START_B           1
 
-#define IDX_CLIPBOARD_DATA 13
 
 #define CLIPBOARD_CONTROL_PTYPE 0x5505
 #define CLIPBOARD_PROTOCOL_VERSION 1
@@ -241,7 +240,7 @@ static void freeAsyncCallbackLbqList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
     while (entry != NULL) {
         PQUEUED_ASYNC_CALLBACK queuedCb = (PQUEUED_ASYNC_CALLBACK)entry->data;
         nextEntry = entry->flink;
-        if (queuedCb->typeIndex == IDX_CLIPBOARD_DATA) {
+        if (queuedCb->packetType == CLIPBOARD_CONTROL_PTYPE) {
             closeClipboardFd(queuedCb->data.clipboard.fd);
         }
         free(queuedCb);
@@ -1002,7 +1001,7 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.dsAdaptiveTrigger.left,
                                                   queuedCb->data.dsAdaptiveTrigger.right);
             break;
-        case IDX_CLIPBOARD_DATA:
+        case CLIPBOARD_CONTROL_PTYPE:
             ListenerCallbacks.clipboardReceived(queuedCb->data.clipboard.formatId,
                                                 queuedCb->data.clipboard.totalBytes,
                                                 queuedCb->data.clipboard.fd);
@@ -1368,7 +1367,7 @@ static int queueClipboardReceivedCallback(uint32_t formatId, uint64_t totalBytes
     }
 
     memset(queuedCb, 0, sizeof(*queuedCb));
-    queuedCb->typeIndex = IDX_CLIPBOARD_DATA;
+    queuedCb->packetType = CLIPBOARD_CONTROL_PTYPE;
     queuedCb->data.clipboard.formatId = formatId;
     queuedCb->data.clipboard.totalBytes = totalBytes;
     queuedCb->data.clipboard.fd = fd;
