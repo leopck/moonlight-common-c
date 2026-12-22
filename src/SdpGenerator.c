@@ -149,7 +149,12 @@ static PSDP_OPTION getAttributesList(void) {
             (EncryptionFeaturesSupported & SS_ENC_CONTROL_V2) &&
             APP_VERSION_AT_LEAST(7, 1, 431)) {
             moonlightFeatureFlags |= ML_FF_CLIPBOARD_V1;
+            if ((StreamConfig.clientFeatures & LI_FF_CLIPBOARD_EXT_FORMATS_V1) &&
+                (SunshineFeatureFlags & LI_FF_CLIPBOARD_EXT_FORMATS_V1)) {
+                moonlightFeatureFlags |= ML_FF_CLIPBOARD_EXT_FORMATS_V1;
+            }
         }
+
         if ((StreamConfig.clientFeatures & LI_FF_COMBINED_DISPLAY_V1) &&
             (SunshineFeatureFlags & LI_FF_COMBINED_DISPLAY_V1)) {
             moonlightFeatureFlags |= ML_FF_COMBINED_DISPLAY_V1;
