@@ -7,6 +7,8 @@ static int batchedScrollDelta;
 static LINKED_BLOCKING_QUEUE packetQueue;
 static LINKED_BLOCKING_QUEUE packetHolderFreeList;
 static PLT_THREAD inputSendThread;
+static PLT_THREAD hoverSettleThread;
+static bool hoverSettleThreadStarted;
 
 static float absCurrentPosX;
 static float absCurrentPosY;
@@ -36,6 +38,10 @@ static uint8_t currentPenToolType;
 // effective input latency by avoiding packet queuing in ENet.
 #define MOUSE_BATCHING_INTERVAL_MS 1
 #define PEN_BATCHING_INTERVAL_MS 1
+
+// After an unreliable hover move, wait this long before flushing one reliable
+// absolute position if no newer hover, drag, click, or relative move arrived.
+#define MOUSE_HOVER_SETTLE_MS 40
 
 // Don't batch up/down/cancel events
 #define TOUCH_EVENT_IS_BATCHABLE(x) ((x) == LI_TOUCH_EVENT_HOVER || (x) == LI_TOUCH_EVENT_MOVE)
@@ -73,12 +79,16 @@ typedef struct _PACKET_HOLDER {
 } PACKET_HOLDER, *PPACKET_HOLDER;
 
 static PLT_MUTEX batchedInputMutex;
+static PLT_COND hoverSettleCond;
+static bool hoverSettleStopping;
 static PPACKET_HOLDER currentQueuedControllerPacket[MAX_GAMEPADS];
 static PPACKET_HOLDER currentQueuedRelativeMousePacket;
 static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
 static uint32_t mouseButtonsHeld;
 static short lastAbsX, lastAbsY, lastAbsRefW, lastAbsRefH;
 static bool lastAbsSentUnreliable;
+static bool unreliableAbsPendingSettle;
+static uint64_t unreliableAbsLastSendMs;
 static struct {
     float x, y, z;
     bool dirty; // Update ready to send (queued packet holder in packetQueue)
@@ -90,6 +100,8 @@ static void resetMouseState(void) {
     mouseButtonsHeld = 0;
     lastAbsX = lastAbsY = lastAbsRefW = lastAbsRefH = 0;
     lastAbsSentUnreliable = false;
+    unreliableAbsPendingSettle = false;
+    unreliableAbsLastSendMs = 0;
 
     // Start with the virtual mouse centered
     absCurrentPosX = absCurrentPosY = 0.5f;
@@ -113,7 +125,10 @@ int initializeInputStream(void) {
     memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
     resetMouseState();
     memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
+    hoverSettleThreadStarted = false;
+    hoverSettleStopping = false;
     PltCreateMutex(&batchedInputMutex);
+    PltCreateConditionVariable(&hoverSettleCond, &batchedInputMutex);
 
     return 0;
 }
@@ -146,6 +161,9 @@ void destroyInputStream(void) {
 
     memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
     resetMouseState();
+    hoverSettleThreadStarted = false;
+    hoverSettleStopping = false;
+    PltDeleteConditionVariable(&hoverSettleCond);
     PltDeleteMutex(&batchedInputMutex);
 }
 
@@ -574,6 +592,90 @@ static int sendEnableHaptics(void) {
     return err;
 }
 
+static int queueAbsoluteMousePositionLocked(short x, short y, short referenceWidth, short referenceHeight,
+                                            bool reliable);
+
+static void waitHoverSettleCondTimedMs(uint32_t timeoutMs) {
+#if defined(LC_WINDOWS)
+    SleepConditionVariableSRW(&hoverSettleCond, &batchedInputMutex, timeoutMs, 0);
+#elif defined(LC_DARWIN)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(timeoutMs / 1000);
+    rel.tv_nsec = (long)(timeoutMs % 1000) * 1000000L;
+    pthread_cond_timedwait_relative_np(&hoverSettleCond, &batchedInputMutex, &rel);
+#elif defined(LC_POSIX) && !defined(__WIIU__) && !defined(__3DS__)
+    struct timeval tv;
+    struct timespec ts;
+    uint64_t totalUsec;
+
+    gettimeofday(&tv, NULL);
+    totalUsec = (uint64_t)tv.tv_usec + (uint64_t)(timeoutMs % 1000) * 1000ULL;
+    ts.tv_sec = tv.tv_sec + (time_t)(timeoutMs / 1000) + (time_t)(totalUsec / 1000000ULL);
+    ts.tv_nsec = (long)((totalUsec % 1000000ULL) * 1000ULL);
+    pthread_cond_timedwait(&hoverSettleCond, &batchedInputMutex, &ts);
+#else
+    PltUnlockMutex(&batchedInputMutex);
+    PltSleepMs(timeoutMs < 10 ? timeoutMs : 10);
+    PltLockMutex(&batchedInputMutex);
+#endif
+}
+
+// Evaluates whether a pending unreliable hover position has settled.
+// Must be called with batchedInputMutex held.
+// Returns 0 when idle or settled, or remaining milliseconds before deadline.
+static uint32_t processHoverSettleLocked(uint64_t nowMs) {
+    if (!unreliableAbsPendingSettle) {
+        return 0;
+    }
+
+    uint64_t elapsedMs = (nowMs >= unreliableAbsLastSendMs) ?
+                         (nowMs - unreliableAbsLastSendMs) :
+                         MOUSE_HOVER_SETTLE_MS;
+    if (elapsedMs < MOUSE_HOVER_SETTLE_MS) {
+        return (uint32_t)(MOUSE_HOVER_SETTLE_MS - elapsedMs);
+    }
+
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        unreliableAbsPendingSettle = false;
+        return 0;
+    }
+
+    int err = queueAbsoluteMousePositionLocked(lastAbsX, lastAbsY, lastAbsRefW, lastAbsRefH, true);
+    if (err == LBQ_SUCCESS) {
+        unreliableAbsPendingSettle = false;
+        lastAbsSentUnreliable = false;
+        currentQueuedAbsoluteMousePacket = NULL;
+        return 0;
+    }
+    else if (err == LBQ_INTERRUPTED) {
+        unreliableAbsPendingSettle = false;
+        return 0;
+    }
+    else {
+        // Queue is temporarily full or out of memory; retry after another settle window.
+        unreliableAbsLastSendMs = nowMs;
+        return MOUSE_HOVER_SETTLE_MS;
+    }
+}
+
+static void hoverSettleThreadProc(void* context) {
+    PltLockMutex(&batchedInputMutex);
+
+    while (!hoverSettleStopping && !PltIsThreadInterrupted(&hoverSettleThread)) {
+        if (!unreliableAbsPendingSettle) {
+            PltWaitForConditionVariable(&hoverSettleCond, &batchedInputMutex);
+            continue;
+        }
+
+        uint32_t waitMs = processHoverSettleLocked(PltGetMillis());
+        if (waitMs > 0 && !hoverSettleStopping && !PltIsThreadInterrupted(&hoverSettleThread)) {
+            waitHoverSettleCondTimedMs(waitMs);
+        }
+    }
+
+    PltUnlockMutex(&batchedInputMutex);
+}
+
 // Begin the input stream
 int startInputStream(void) {
     int err;
@@ -582,6 +684,18 @@ int startInputStream(void) {
     if (err != 0) {
         return err;
     }
+
+    PltLockMutex(&batchedInputMutex);
+    hoverSettleStopping = false;
+    PltUnlockMutex(&batchedInputMutex);
+
+    err = PltCreateThread("InputHover", hoverSettleThreadProc, NULL, &hoverSettleThread);
+    if (err != 0) {
+        LbqSignalQueueShutdown(&packetQueue);
+        PltJoinThread(&inputSendThread);
+        return err;
+    }
+    hoverSettleThreadStarted = true;
 
     // Allow input packets to be queued now
     atomic_store_explicit(&initialized, true, memory_order_release);
@@ -596,6 +710,19 @@ int startInputStream(void) {
 int stopInputStream(void) {
     // No more packets should be queued now
     atomic_store_explicit(&initialized, false, memory_order_release);
+
+    PltLockMutex(&batchedInputMutex);
+    hoverSettleStopping = true;
+    unreliableAbsPendingSettle = false;
+    PltBroadcastConditionVariable(&hoverSettleCond);
+    PltUnlockMutex(&batchedInputMutex);
+
+    if (hoverSettleThreadStarted) {
+        PltInterruptThread(&hoverSettleThread);
+        PltJoinThread(&hoverSettleThread);
+        hoverSettleThreadStarted = false;
+    }
+
     LbqSignalQueueShutdown(&packetHolderFreeList);
 
     // Signal the input send thread to drain all pending
@@ -680,6 +807,7 @@ static int ensureReliableMousePositionLocked(void) {
         lastAbsSentUnreliable = false;
     }
 
+    unreliableAbsPendingSettle = false;
     currentQueuedAbsoluteMousePacket = NULL;
     return LBQ_SUCCESS;
 }
@@ -732,7 +860,8 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
 }
 
 static int sendMousePositionLocked(short x, short y, short referenceWidth, short referenceHeight) {
-    int err = queueAbsoluteMousePositionLocked(x, y, referenceWidth, referenceHeight, mouseButtonsHeld != 0);
+    bool reliable = mouseButtonsHeld != 0;
+    int err = queueAbsoluteMousePositionLocked(x, y, referenceWidth, referenceHeight, reliable);
     if (err != LBQ_SUCCESS) {
         return err;
     }
@@ -742,7 +871,18 @@ static int sendMousePositionLocked(short x, short y, short referenceWidth, short
     lastAbsY = y;
     lastAbsRefW = referenceWidth;
     lastAbsRefH = referenceHeight;
-    lastAbsSentUnreliable = mouseButtonsHeld == 0;
+    lastAbsSentUnreliable = !reliable;
+    if (reliable) {
+        unreliableAbsPendingSettle = false;
+    }
+    else {
+        bool wasPending = unreliableAbsPendingSettle;
+        unreliableAbsPendingSettle = true;
+        unreliableAbsLastSendMs = PltGetMillis();
+        if (!wasPending) {
+            PltSignalConditionVariable(&hoverSettleCond);
+        }
+    }
 
     absCurrentPosX = CLAMP(x, 0, referenceWidth - 1) / (float)(referenceWidth - 1);
     absCurrentPosY = CLAMP(y, 0, referenceHeight - 1) / (float)(referenceHeight - 1);

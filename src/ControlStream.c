@@ -165,6 +165,7 @@ static CLIPBOARD_RECEIVE_STATE clipboardReceive;
 static uint64_t clipboardQueuedBytes;
 static uint32_t nextClipboardTransferId;
 static bool clipboardNegotiated;
+static bool clipboardExtFormatsNegotiated = false;
 static atomic_bool asyncCallbackStopFromCallback;
 static atomic_bool clipboardStopping;
 static PLT_EVENT idrFrameRequiredEvent;
@@ -285,6 +286,9 @@ int initializeControlStream(void) {
                           ((StreamConfig.clientFeatures & LI_FF_CLIPBOARD_V1) != 0) &&
                           ((SunshineFeatureFlags & LI_FF_CLIPBOARD_V1) != 0) &&
                           ((EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) != 0);
+    clipboardExtFormatsNegotiated = clipboardNegotiated &&
+                                    ((StreamConfig.clientFeatures & LI_FF_CLIPBOARD_EXT_FORMATS_V1) != 0) &&
+                                    ((SunshineFeatureFlags & LI_FF_CLIPBOARD_EXT_FORMATS_V1) != 0);
     clipboardSendThreadStarted = false;
     clipboardQueuedBytes = 0;
     nextClipboardTransferId = 1;
@@ -340,6 +344,7 @@ void destroyControlStream(void) {
     PltDeleteMutex(&hdrMutex);
     PltDeleteMutex(&enetMutex);
     clipboardNegotiated = false;
+    clipboardExtFormatsNegotiated = false;
 }
 
 static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) {
@@ -1325,6 +1330,12 @@ bool LiIsClipboardNegotiated(void) {
     return clipboardNegotiated &&
            !atomic_load_explicit(&clipboardStopping, memory_order_acquire);
 }
+
+bool LiIsClipboardExtendedFormatsNegotiated(void) {
+    return clipboardExtFormatsNegotiated &&
+           !atomic_load_explicit(&clipboardStopping, memory_order_acquire);
+}
+
 
 // Takes ownership of either the descriptor or the buffer, even on failure.
 static int queueClipboardSend(uint32_t formatId, uint64_t totalBytes, int fd, unsigned char* buffer) {

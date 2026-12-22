@@ -1079,6 +1079,10 @@ void LiRequestIdrFrame(void);
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 #define LI_FF_CLIPBOARD_V1            0x04 // Native clipboard transfers supported
 #define LI_FF_COMBINED_DISPLAY_V1    0x08 // Combined multi-monitor desktop streaming supported
+#define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000 // Extended clipboard formats (SVG, XML Spreadsheet) supported
+
+// Extended client feature flags for x-ml-general.featureFlags.
+#define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040 // Client supports extended clipboard formats
 
 // Clipboard formats supported by the clipboard transfer APIs.
 #define LI_CLIPBOARD_FORMAT_SNAPSHOT         1
@@ -1219,6 +1223,10 @@ bool LiGetCurrentStreamDimensions(int* width, int* height);
 
 // Returns true when the active connection negotiated encrypted clipboard v1.
 bool LiIsClipboardNegotiated(void);
+
+// Returns true when the active connection negotiated extended clipboard formats.
+bool LiIsClipboardExtendedFormatsNegotiated(void);
+
 
 // Queues a clipboard transfer from the current position of a readable,
 // seekable file descriptor. The descriptor is owned by common-c on both
