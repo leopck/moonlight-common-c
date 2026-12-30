@@ -7,6 +7,8 @@ static int batchedScrollDelta;
 static LINKED_BLOCKING_QUEUE packetQueue;
 static LINKED_BLOCKING_QUEUE packetHolderFreeList;
 static PLT_THREAD inputSendThread;
+static PLT_THREAD hoverSettleThread;
+static bool hoverSettleThreadStarted;
 
 static float absCurrentPosX;
 static float absCurrentPosY;
@@ -36,6 +38,10 @@ static uint8_t currentPenToolType;
 // effective input latency by avoiding packet queuing in ENet.
 #define MOUSE_BATCHING_INTERVAL_MS 1
 #define PEN_BATCHING_INTERVAL_MS 1
+
+// After an unreliable hover move, wait this long before flushing one reliable
+// absolute position if no newer hover, drag, click, or relative move arrived.
+#define MOUSE_HOVER_SETTLE_MS 40
 
 // Don't batch up/down/cancel events
 #define TOUCH_EVENT_IS_BATCHABLE(x) ((x) == LI_TOUCH_EVENT_HOVER || (x) == LI_TOUCH_EVENT_MOVE)
@@ -73,13 +79,33 @@ typedef struct _PACKET_HOLDER {
 } PACKET_HOLDER, *PPACKET_HOLDER;
 
 static PLT_MUTEX batchedInputMutex;
+static PLT_COND hoverSettleCond;
+static bool hoverSettleStopping;
 static PPACKET_HOLDER currentQueuedControllerPacket[MAX_GAMEPADS];
 static PPACKET_HOLDER currentQueuedRelativeMousePacket;
 static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
+static uint32_t mouseButtonsHeld;
+static short lastAbsX, lastAbsY, lastAbsRefW, lastAbsRefH;
+static bool lastAbsSentUnreliable;
+static bool unreliableAbsPendingSettle;
+static uint64_t unreliableAbsLastSendMs;
 static struct {
     float x, y, z;
     bool dirty; // Update ready to send (queued packet holder in packetQueue)
 } currentGamepadSensorState[MAX_GAMEPADS][MAX_MOTION_EVENTS];
+
+static void resetMouseState(void) {
+    currentQueuedRelativeMousePacket = NULL;
+    currentQueuedAbsoluteMousePacket = NULL;
+    mouseButtonsHeld = 0;
+    lastAbsX = lastAbsY = lastAbsRefW = lastAbsRefH = 0;
+    lastAbsSentUnreliable = false;
+    unreliableAbsPendingSettle = false;
+    unreliableAbsLastSendMs = 0;
+
+    // Start with the virtual mouse centered
+    absCurrentPosX = absCurrentPosY = 0.5f;
+}
 
 // Initializes the input stream
 int initializeInputStream(void) {
@@ -96,14 +122,13 @@ int initializeInputStream(void) {
     currentPenButtonState = 0;
     currentPenToolType = 0;
 
-    // Start with the virtual mouse centered
-    absCurrentPosX = absCurrentPosY = 0.5f;
-
     memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
-    currentQueuedRelativeMousePacket = NULL;
-    currentQueuedAbsoluteMousePacket = NULL;
+    resetMouseState();
     memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
+    hoverSettleThreadStarted = false;
+    hoverSettleStopping = false;
     PltCreateMutex(&batchedInputMutex);
+    PltCreateConditionVariable(&hoverSettleCond, &batchedInputMutex);
 
     return 0;
 }
@@ -135,8 +160,10 @@ void destroyInputStream(void) {
     }
 
     memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
-    currentQueuedRelativeMousePacket = NULL;
-    currentQueuedAbsoluteMousePacket = NULL;
+    resetMouseState();
+    hoverSettleThreadStarted = false;
+    hoverSettleStopping = false;
+    PltDeleteConditionVariable(&hoverSettleCond);
     PltDeleteMutex(&batchedInputMutex);
 }
 
@@ -565,6 +592,70 @@ static int sendEnableHaptics(void) {
     return err;
 }
 
+static int queueAbsoluteMousePositionLocked(short x, short y, short referenceWidth, short referenceHeight,
+                                            bool reliable);
+
+// Evaluates whether a pending unreliable hover position has settled.
+// Must be called with batchedInputMutex held.
+// Returns 0 when idle or settled, or remaining milliseconds before deadline.
+static uint32_t processHoverSettleLocked(uint64_t nowMs) {
+    if (!unreliableAbsPendingSettle) {
+        return 0;
+    }
+
+    uint64_t elapsedMs = (nowMs >= unreliableAbsLastSendMs) ?
+                         (nowMs - unreliableAbsLastSendMs) :
+                         MOUSE_HOVER_SETTLE_MS;
+    if (elapsedMs < MOUSE_HOVER_SETTLE_MS) {
+        return (uint32_t)(MOUSE_HOVER_SETTLE_MS - elapsedMs);
+    }
+
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        unreliableAbsPendingSettle = false;
+        return 0;
+    }
+
+    int err = queueAbsoluteMousePositionLocked(lastAbsX, lastAbsY, lastAbsRefW, lastAbsRefH, true);
+    if (err == LBQ_SUCCESS) {
+        unreliableAbsPendingSettle = false;
+        lastAbsSentUnreliable = false;
+        currentQueuedAbsoluteMousePacket = NULL;
+        return 0;
+    }
+    else if (err == LBQ_INTERRUPTED) {
+        unreliableAbsPendingSettle = false;
+        return 0;
+    }
+    else {
+        // Queue is temporarily full or out of memory; retry after another settle window.
+        unreliableAbsLastSendMs = nowMs;
+        return MOUSE_HOVER_SETTLE_MS;
+    }
+}
+
+static void hoverSettleThreadProc(void* context) {
+    for (;;) {
+        PltLockMutex(&batchedInputMutex);
+
+        while (!unreliableAbsPendingSettle && !hoverSettleStopping &&
+               !PltIsThreadInterrupted(&hoverSettleThread)) {
+            PltWaitForConditionVariable(&hoverSettleCond, &batchedInputMutex);
+        }
+
+        if (hoverSettleStopping || PltIsThreadInterrupted(&hoverSettleThread)) {
+            PltUnlockMutex(&batchedInputMutex);
+            return;
+        }
+
+        uint32_t waitMs = processHoverSettleLocked(PltGetMillis());
+        PltUnlockMutex(&batchedInputMutex);
+
+        if (waitMs > 0) {
+            PltSleepMsInterruptible(&hoverSettleThread, waitMs);
+        }
+    }
+}
+
 // Begin the input stream
 int startInputStream(void) {
     int err;
@@ -573,6 +664,18 @@ int startInputStream(void) {
     if (err != 0) {
         return err;
     }
+
+    PltLockMutex(&batchedInputMutex);
+    hoverSettleStopping = false;
+    PltUnlockMutex(&batchedInputMutex);
+
+    err = PltCreateThread("InputHover", hoverSettleThreadProc, NULL, &hoverSettleThread);
+    if (err != 0) {
+        LbqSignalQueueShutdown(&packetQueue);
+        PltJoinThread(&inputSendThread);
+        return err;
+    }
+    hoverSettleThreadStarted = true;
 
     // Allow input packets to be queued now
     atomic_store_explicit(&initialized, true, memory_order_release);
@@ -587,6 +690,19 @@ int startInputStream(void) {
 int stopInputStream(void) {
     // No more packets should be queued now
     atomic_store_explicit(&initialized, false, memory_order_release);
+
+    PltLockMutex(&batchedInputMutex);
+    hoverSettleStopping = true;
+    unreliableAbsPendingSettle = false;
+    PltBroadcastConditionVariable(&hoverSettleCond);
+    PltUnlockMutex(&batchedInputMutex);
+
+    if (hoverSettleThreadStarted) {
+        PltInterruptThread(&hoverSettleThread);
+        PltJoinThread(&hoverSettleThread);
+        hoverSettleThreadStarted = false;
+    }
+
     LbqSignalQueueShutdown(&packetHolderFreeList);
 
     // Signal the input send thread to drain all pending
@@ -597,117 +713,44 @@ int stopInputStream(void) {
     return 0;
 }
 
-// Send a mouse move event to the streaming machine
-int LiSendMouseMoveEvent(short deltaX, short deltaY) {
-    PPACKET_HOLDER holder;
-    int err;
-    bool enqueueHolder = false;
-
-    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
-        return -2;
+// Keep batchedInputMutex locked through each queue offer so a button event
+// cannot pass a motion packet or split a position update from its click.
+static int queueMousePacketLocked(PPACKET_HOLDER holder) {
+    int err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        freePacketHolder(holder);
     }
-
-    if (deltaX == 0 && deltaY == 0) {
-        return 0;
-    }
-
-    PltLockMutex(&batchedInputMutex);
-
-    // Switching to relative motion ends any pending absolute mouse batch
-    currentQueuedAbsoluteMousePacket = NULL;
-
-    holder = currentQueuedRelativeMousePacket;
-    if (!holder) {
-        PltUnlockMutex(&batchedInputMutex);
-
-        holder = allocatePacketHolder(0);
-        if (holder == NULL) {
-            return -1;
-        }
-
-        holder->channelId = CTRL_CHANNEL_MOUSE;
-
-        // TODO: Send this as unreliable sequenced when we have a delayed reliable retransmission thread
-        // and protocol updates to allow us to determine which unreliable messages were dropped.
-        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
-        holder->packet.mouseMoveRel.header.size = BE32(sizeof(NV_REL_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
-        holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC);
-
-        holder->relMouseDeltaX = 0;
-        holder->relMouseDeltaY = 0;
-
-        enqueueHolder = true;
-
-        PltLockMutex(&batchedInputMutex);
-        currentQueuedRelativeMousePacket = holder;
-    }
-
-    // Combine previous deltas with the new one
-    holder->relMouseDeltaX += deltaX;
-    holder->relMouseDeltaY += deltaY;
-
-    PltUnlockMutex(&batchedInputMutex);
-
-    if (enqueueHolder) {
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err != LBQ_SUCCESS) {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-
-            PltLockMutex(&batchedInputMutex);
-            if (currentQueuedRelativeMousePacket == holder) {
-                currentQueuedRelativeMousePacket = NULL;
-            }
-            PltUnlockMutex(&batchedInputMutex);
-
-            freePacketHolder(holder);
-        }
-    }
-    else {
-        err = 0;
-    }
-
     return err;
 }
 
-// Send a mouse position update to the streaming machine
-int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight) {
-    PPACKET_HOLDER holder;
-    int err;
-    bool enqueueHolder = false;
+static int finishMouseEvent(int err) {
+    PltUnlockMutex(&batchedInputMutex);
 
-    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
-        return -2;
+    // The log callback can call back into the input API.
+    if (err == LBQ_BOUND_EXCEEDED) {
+        Limelog("Input queue reached maximum size limit\n");
     }
+    return err;
+}
 
-    PltLockMutex(&batchedInputMutex);
-
-    // Switching to absolute position ends any pending relative mouse batch
-    currentQueuedRelativeMousePacket = NULL;
-
-    holder = currentQueuedAbsoluteMousePacket;
+static int queueAbsoluteMousePositionLocked(short x, short y, short referenceWidth, short referenceHeight,
+                                            bool reliable) {
+    PPACKET_HOLDER holder = currentQueuedAbsoluteMousePacket;
     if (!holder) {
-        PltUnlockMutex(&batchedInputMutex);
-
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
             return -1;
         }
 
         holder->channelId = CTRL_CHANNEL_MOUSE;
-
-        // TODO: Send this as unreliable sequenced when we have a delayed reliable retransmission thread
-        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
-
+        // ENet sequences hover packets but does not retransmit stale positions.
+        holder->enetPacketFlags = reliable ? ENET_PACKET_FLAG_RELIABLE : 0;
         holder->packet.mouseMoveAbs.header.size = BE32(sizeof(NV_ABS_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
         holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
         holder->packet.mouseMoveAbs.unused = 0;
-
-        enqueueHolder = true;
-
-        PltLockMutex(&batchedInputMutex);
-        currentQueuedAbsoluteMousePacket = holder;
+    }
+    else if (reliable) {
+        holder->enetPacketFlags |= ENET_PACKET_FLAG_RELIABLE;
     }
 
     // Overwrite the previous mouse location with the new one
@@ -722,46 +765,136 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
     holder->packet.mouseMoveAbs.width = BE16(referenceWidth - 1);
     holder->packet.mouseMoveAbs.height = BE16(referenceHeight - 1);
 
-    PltUnlockMutex(&batchedInputMutex);
-
-    if (enqueueHolder) {
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (!currentQueuedAbsoluteMousePacket) {
+        int err = queueMousePacketLocked(holder);
         if (err != LBQ_SUCCESS) {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
+            return err;
+        }
+        currentQueuedAbsoluteMousePacket = holder;
+    }
 
-            PltLockMutex(&batchedInputMutex);
-            if (currentQueuedAbsoluteMousePacket == holder) {
-                currentQueuedAbsoluteMousePacket = NULL;
-            }
-            PltUnlockMutex(&batchedInputMutex);
+    return LBQ_SUCCESS;
+}
 
-            freePacketHolder(holder);
+// A click or a relative delta needs an exact starting position. Upgrade a
+// pending hover in place, or resend it if the send thread already took it.
+static int ensureReliableMousePositionLocked(void) {
+    if (lastAbsSentUnreliable) {
+        int err = queueAbsoluteMousePositionLocked(lastAbsX, lastAbsY, lastAbsRefW, lastAbsRefH, true);
+        if (err != LBQ_SUCCESS) {
+            return err;
+        }
+        lastAbsSentUnreliable = false;
+    }
+
+    unreliableAbsPendingSettle = false;
+    currentQueuedAbsoluteMousePacket = NULL;
+    return LBQ_SUCCESS;
+}
+
+// Send a mouse move event to the streaming machine
+int LiSendMouseMoveEvent(short deltaX, short deltaY) {
+    PPACKET_HOLDER holder;
+    int err;
+
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        return -2;
+    }
+
+    if (deltaX == 0 && deltaY == 0) {
+        return 0;
+    }
+
+    PltLockMutex(&batchedInputMutex);
+
+    err = ensureReliableMousePositionLocked();
+    if (err != LBQ_SUCCESS) {
+        return finishMouseEvent(err);
+    }
+
+    holder = currentQueuedRelativeMousePacket;
+    if (!holder) {
+        holder = allocatePacketHolder(0);
+        if (holder == NULL) {
+            return finishMouseEvent(-1);
+        }
+
+        holder->channelId = CTRL_CHANNEL_MOUSE;
+        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+        holder->packet.mouseMoveRel.header.size = BE32(sizeof(NV_REL_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
+        holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC);
+        holder->relMouseDeltaX = deltaX;
+        holder->relMouseDeltaY = deltaY;
+
+        err = queueMousePacketLocked(holder);
+        if (err == LBQ_SUCCESS) {
+            currentQueuedRelativeMousePacket = holder;
         }
     }
     else {
-        err = 0;
+        holder->relMouseDeltaX += deltaX;
+        holder->relMouseDeltaY += deltaY;
     }
 
-    // This is not thread safe, but it's not a big deal because callers that want to
-    // use LiSendRelativeMotionAsMousePositionEvent() must not mix these function
-    // without synchronization (otherwise the state of the cursor on the host is
-    // undefined anyway).
+    return finishMouseEvent(err);
+}
+
+static int sendMousePositionLocked(short x, short y, short referenceWidth, short referenceHeight) {
+    bool reliable = mouseButtonsHeld != 0;
+    int err = queueAbsoluteMousePositionLocked(x, y, referenceWidth, referenceHeight, reliable);
+    if (err != LBQ_SUCCESS) {
+        return err;
+    }
+
+    currentQueuedRelativeMousePacket = NULL;
+    lastAbsX = x;
+    lastAbsY = y;
+    lastAbsRefW = referenceWidth;
+    lastAbsRefH = referenceHeight;
+    lastAbsSentUnreliable = !reliable;
+    if (reliable) {
+        unreliableAbsPendingSettle = false;
+    }
+    else {
+        bool wasPending = unreliableAbsPendingSettle;
+        unreliableAbsPendingSettle = true;
+        unreliableAbsLastSendMs = PltGetMillis();
+        if (!wasPending) {
+            PltSignalConditionVariable(&hoverSettleCond);
+        }
+    }
+
     absCurrentPosX = CLAMP(x, 0, referenceWidth - 1) / (float)(referenceWidth - 1);
     absCurrentPosY = CLAMP(y, 0, referenceHeight - 1) / (float)(referenceHeight - 1);
 
-    return err;
+    return LBQ_SUCCESS;
+}
+
+// Send a mouse position update to the streaming machine
+int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        return -2;
+    }
+
+    PltLockMutex(&batchedInputMutex);
+    return finishMouseEvent(sendMousePositionLocked(x, y, referenceWidth, referenceHeight));
 }
 
 // Send a relative motion event using absolute position to the streaming machine
 int LiSendMouseMoveAsMousePositionEvent(short deltaX, short deltaY, short referenceWidth, short referenceHeight) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        return -2;
+    }
+
+    PltLockMutex(&batchedInputMutex);
+
     // Convert the current position to be relative to the provided reference dimensions
     short oldPositionX = (short)(absCurrentPosX * referenceWidth);
     short oldPositionY = (short)(absCurrentPosY * referenceHeight);
 
-    return LiSendMousePositionEvent(CLAMP(oldPositionX + deltaX, 0, referenceWidth),
-                                    CLAMP(oldPositionY + deltaY, 0, referenceHeight),
-                                    referenceWidth, referenceHeight);
+    return finishMouseEvent(sendMousePositionLocked((short)CLAMP(oldPositionX + deltaX, 0, referenceWidth),
+                                                     (short)CLAMP(oldPositionY + deltaY, 0, referenceHeight),
+                                                     referenceWidth, referenceHeight));
 }
 
 // Send a mouse button event to the streaming machine
@@ -796,22 +929,34 @@ int LiSendMouseButtonEvent(char action, int button) {
     holder->packet.mouseButton.header.magic = LE32(magic);
     holder->packet.mouseButton.button = (uint8_t)button;
 
-    // End any current mouse motion batches so that mouse movements that occurred
-    // before this button event are sent before it, and mouse movements that occur
-    // after this button event are sent after it.
     PltLockMutex(&batchedInputMutex);
-    currentQueuedRelativeMousePacket = NULL;
-    currentQueuedAbsoluteMousePacket = NULL;
-    PltUnlockMutex(&batchedInputMutex);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-    if (err != LBQ_SUCCESS) {
-        LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-        Limelog("Input queue reached maximum size limit\n");
-        freePacketHolder(holder);
+    if (action == BUTTON_ACTION_PRESS) {
+        err = ensureReliableMousePositionLocked();
+        if (err != LBQ_SUCCESS) {
+            freePacketHolder(holder);
+            return finishMouseEvent(err);
+        }
     }
 
-    return err;
+    err = queueMousePacketLocked(holder);
+    if (err == LBQ_SUCCESS) {
+        // Never batch motion across a button event.
+        currentQueuedRelativeMousePacket = NULL;
+        currentQueuedAbsoluteMousePacket = NULL;
+
+        if (button >= BUTTON_LEFT && button <= BUTTON_X2) {
+            uint32_t mask = 1u << (button - BUTTON_LEFT);
+            if (action == BUTTON_ACTION_PRESS) {
+                mouseButtonsHeld |= mask;
+            }
+            else {
+                mouseButtonsHeld &= ~mask;
+            }
+        }
+    }
+
+    return finishMouseEvent(err);
 }
 
 // Send a key press event to the streaming machine
