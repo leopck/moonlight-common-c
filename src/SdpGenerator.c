@@ -159,6 +159,16 @@ static PSDP_OPTION getAttributesList(void) {
             (SunshineFeatureFlags & LI_FF_COMBINED_DISPLAY_V1)) {
             moonlightFeatureFlags |= ML_FF_COMBINED_DISPLAY_V1;
         }
+
+        if ((StreamConfig.clientFeatures & LI_FF_PRODUCTIVITY_BULK_V1) &&
+            (SunshineFeatureFlags & LI_FF_PRODUCTIVITY_BULK_V1)) {
+            moonlightFeatureFlags |= ML_FF_PRODUCTIVITY_BULK_V1;
+        }
+
+        if ((StreamConfig.clientFeatures & LI_FF_PER_MONITOR_V1) &&
+            (SunshineFeatureFlags & LI_FF_PER_MONITOR_V1)) {
+            moonlightFeatureFlags |= ML_FF_PER_MONITOR_V1;
+        }
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
 

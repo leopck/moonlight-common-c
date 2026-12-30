@@ -1077,12 +1077,12 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
-#define LI_FF_CLIPBOARD_V1            0x04 // Native clipboard transfers supported
-#define LI_FF_COMBINED_DISPLAY_V1    0x08 // Combined multi-monitor desktop streaming supported
+// Productivity extensions use a private high range shared with ML_FF_ values.
+#define LI_FF_CLIPBOARD_V1            0x00100000 // Native clipboard transfers supported
+#define LI_FF_COMBINED_DISPLAY_V1     0x00200000 // Combined multi-monitor desktop streaming supported
 #define LI_FF_CLIPBOARD_EXT_FORMATS_V1 0x00400000 // Extended clipboard formats (SVG, XML Spreadsheet) supported
-
-// Extended client feature flags for x-ml-general.featureFlags.
-#define ML_FF_CLIPBOARD_EXT_FORMATS_V1 0x00000040 // Client supports extended clipboard formats
+#define LI_FF_PRODUCTIVITY_BULK_V1    0x00800000 // Encrypted productivity bulk connection supported
+#define LI_FF_PER_MONITOR_V1          0x01000000 // Per-monitor pinned streams supported
 
 // Clipboard formats supported by the clipboard transfer APIs.
 #define LI_CLIPBOARD_FORMAT_SNAPSHOT         1
